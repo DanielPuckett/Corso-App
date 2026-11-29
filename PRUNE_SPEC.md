@@ -141,3 +141,7 @@ Durations: `m` (minutes), `h`, `d`, `w`, `M` (months), `y`. Lowercase `m` is min
 - Add `prune_job.py` to the `COPY` line in `Dockerfile`.
 - Add `tzdata` to `requirements.txt` (the slim image may lack zone data).
 - Copy changed files to the NAS `~/corso-tui`, then `docker compose build`.
+
+## Later
+
+- **Canary in the TUI, from a cache.** Looking the canary up live when a OneDrive row is highlighted is too slow: one `backup details` call takes about 18.5 s, because it starts a Corso container and opens the repo. The prune job already reads the canary once a day, so it could append each result (snapshot ID, the file's modified time, lag, OK/stale/missing) to a small file such as `/mnt/corso_tui/canary_cache.json`, and the TUI could show a Canary column from that file without calling Corso. Only snapshots the job has checked would have a value. Until then, the Duration column is the visual check (about 3 min for a full OneDrive run; a run that failed early is much shorter).
