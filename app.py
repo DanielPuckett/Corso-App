@@ -1,5 +1,8 @@
 """Corso Backup Manager TUI."""
+from __future__ import annotations
+
 import asyncio
+import os
 import yaml
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,6 +18,34 @@ from textual.widgets import (
 import corso
 
 CONFIG_PATH = Path("/mnt/corso_tui/config.yaml")
+PAN_STEP = 10  # columns per Left/Right press when panning
+
+
+def min_width_setting() -> int | None:
+    """TUI_MIN_WIDTH: the main screen is never narrower than this; a narrower terminal pans
+    sideways instead (Left/Right, Ctrl+Left/Right). Unset or 'auto' = as wide as the widest of
+    the top bar, the snapshot list and the key help line. A number = that width. 0 = off.
+    Returns None for auto."""
+    raw = os.environ.get("TUI_MIN_WIDTH", "auto").strip().lower()
+    if raw in ("", "auto"):
+        return None
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return None
+
+
+class SnapshotTable(DataTable):
+    """Row-cursor table. Left/Right pan the screen when it is wider than the terminal;
+    otherwise they keep DataTable's behaviour (scroll the table's own columns)."""
+
+    def action_cursor_left(self) -> None:
+        if not self.app.pan(-1):
+            super().action_cursor_left()
+
+    def action_cursor_right(self) -> None:
+        if not self.app.pan(1):
+            super().action_cursor_right()
 
 
 def load_config() -> dict:
@@ -424,12 +455,15 @@ class CorsoApp(App):
     #top-bar Button { margin-left: 1; }
     #snapshot-table { height: 1fr; }
     #status-bar { height: 1; padding: 0 1; }
-    #confirm-dialog { width: 60; height: 12; border: thick $accent; padding: 1 2; align: center middle; }
+    #confirm-dialog { width: 60; max-width: 100%; height: 12; max-height: 100%; overflow-y: auto; border: thick $accent; padding: 1 2; align: center middle; }
     #confirm-buttons { height: 3; align: center middle; }
-    #output-dialog { width: 80%; height: 80%; border: thick $accent; padding: 1 2; }
+    #confirm-buttons Button { min-width: 8; margin: 0 1; }
+    #output-dialog { width: 80%; min-width: 40; max-width: 100%; height: 80%; border: thick $accent; padding: 1 2; }
     #output-body { height: 1fr; }
-    #re-dialog { width: 70; height: 18; border: thick $accent; padding: 1 2; align: center middle; }
+    #re-dialog { width: 70; max-width: 100%; height: 18; max-height: 100%; overflow-y: auto; border: thick $accent; padding: 1 2; align: center middle; }
     #re-buttons { height: 3; align: center middle; }
+    #re-buttons Button { min-width: 8; margin: 0 1 0 0; }
+    #re-title { width: 100%; height: auto; }
     #detail-screen { width: 100%; height: 100%; }
     #detail-tree { height: 1fr; }
     .marked { background: $warning 30%; }
@@ -445,6 +479,11 @@ class CorsoApp(App):
         Binding("u", "unmark_all", "Unmark All"),
         Binding("s", "toggle_sort", "Sort ↑↓"),
         Binding("f5", "refresh_users", "Refresh Users"),
+        Binding("ctrl+left", "pan_left", "Pan left", show=False),
+        Binding("ctrl+right", "pan_right", "Pan right", show=False),
+        # Plain Left/Right pan too, unless the focused control uses them (the date fields do)
+        Binding("left", "pan_left", "Pan left", show=False),
+        Binding("right", "pan_right", "Pan right", show=False),
     ]
 
     def __init__(self) -> None:
@@ -470,11 +509,27 @@ class CorsoApp(App):
             yield Input(placeholder="From YYYY-MM-DD", id="date-from")
             yield Input(placeholder="To YYYY-MM-DD", id="date-to")
             yield Button("Load", id="load-btn")
-        yield DataTable(id="snapshot-table")
+        yield SnapshotTable(id="snapshot-table")
         yield Label("Ready. Select user + service, set date range, press Load.", id="status-bar")
         yield Footer()
 
     def on_mount(self) -> None:
+        self.main_screen = self.screen  # sizing and panning always act on this screen, not on dialogs
+        setting = min_width_setting()
+        self.min_width_auto = setting is None
+        self.min_width = 1 if setting is None else setting  # auto: real value set by _fit_width()
+        if self.min_width:
+            self.screen.styles.overflow_x = "auto"
+            # The status line follows the screen width (long text is cut off rather than widening the screen)
+            self.query_one("#status-bar").styles.width = "100%"
+            # Unpin the key help line so it pans with the rest of the screen
+            self.query_one(Footer).styles.dock = "none"
+            self._apply_min_width(self.min_width)
+            if self.min_width_auto:
+                self.call_after_refresh(self._fit_width)
+                # The key help line lays out its keys a moment after mount (longer on a slow machine)
+                for delay in (0.3, 1.0, 2.5):
+                    self.set_timer(delay, self._fit_width)
         table = self.query_one("#snapshot-table", DataTable)
         table.cursor_type = "row"
         table.add_column("✓", key="mark", width=3)
@@ -488,6 +543,48 @@ class CorsoApp(App):
         now = datetime.now(timezone.utc)
         self.query_one("#date-from", Input).value = (now - timedelta(days=30)).strftime("%Y-%m-%d")
         self.query_one("#date-to", Input).value = now.strftime("%Y-%m-%d")
+
+    def _apply_min_width(self, width: int) -> None:
+        main = self.main_screen
+        for w in (main.query_one("#top-bar"), main.query_one("#snapshot-table"),
+                  main.query_one("#status-bar"), main.query_one(Footer)):
+            w.styles.min_width = width
+
+    def _fit_width(self) -> None:
+        """Auto width: the widest of the top bar's controls, the snapshot list and the key help line."""
+        if not getattr(self, "min_width_auto", False) or self.screen is not self.main_screen:
+            return  # only measure while the main screen is showing (a dialog or Browse may be open)
+        main = self.main_screen
+        top = main.query_one("#top-bar")
+        top_w = sum(c.outer_size.width for c in top.children if c.display) + top.styles.padding.left + top.styles.padding.right
+        foot_w = sum(c.outer_size.width for c in main.query_one(Footer).children)
+        table = main.query_one("#snapshot-table")
+        # + room for the list's own vertical scrollbar, so a long list doesn't add a horizontal one
+        table_w = table.virtual_size.width + table.styles.scrollbar_size_vertical
+        # Grow only: the key help line changes with focus and is rebuilt while focus moves, so a
+        # measurement taken mid-redraw can be too small. Never shrink below what was needed before.
+        new = max(self.min_width, top_w, foot_w, table_w, 40)
+        if new != self.min_width:
+            self.min_width = new
+            self._apply_min_width(new)
+
+    def pan(self, direction: int) -> bool:
+        """Scroll the main screen sideways by PAN_STEP columns. False if there is nothing to pan."""
+        scr = self.screen
+        if scr is not getattr(self, "main_screen", None) or not getattr(self, "min_width", 0) or scr.max_scroll_x <= 0:
+            return False
+        scr.scroll_to(x=max(0, min(scr.max_scroll_x, scr.scroll_x + direction * PAN_STEP)), animate=False)
+        return True
+
+    def on_descendant_focus(self, event) -> None:
+        # The key help line is rebuilt for the newly focused control; measure again once it has been
+        self.call_after_refresh(self._fit_width)
+
+    def action_pan_left(self) -> None:
+        self.pan(-1)
+
+    def action_pan_right(self) -> None:
+        self.pan(1)
 
     def _status(self, msg: str) -> None:
         self.query_one("#status-bar", Label).update(msg)
@@ -576,6 +673,7 @@ class CorsoApp(App):
                 s.duration, s.status, s.user, s.data,
                 key=s.id,
             )
+        self.call_after_refresh(self._fit_width)
 
     def action_toggle_mark(self) -> None:
         table = self.query_one("#snapshot-table", DataTable)

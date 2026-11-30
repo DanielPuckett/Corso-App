@@ -92,6 +92,10 @@ docker compose build
 docker compose run --rm corso-tui
 ```
 
+## Small screens
+
+On a terminal narrower than the screen's content, the main screen pans sideways instead of cutting off controls: Left/Right (or Ctrl+Left/Right) move 10 columns per press, from any control except the date fields, which keep the arrows for the text cursor. The top bar, the list, the status line and the key help line all pan together. Dialogs fit the screen width and scroll vertically if they are taller than the screen; Tab moves through their fields. A wide terminal looks the same as before. `TUI_MIN_WIDTH` sets the width: unset or `auto` fits the widest of the top bar, the list and the key help line; a number fixes it; `0` turns panning off. Set it in the shell that runs `docker compose`; the compose file passes it into the container.
+
 ## Keybindings
 
 ### Main screen
